@@ -35,6 +35,39 @@ This should be the responsibility of the proxy environment.
 Client apps running on the same host as the server app could use ws://127.1:8080/ to connect.
 Native NATS is run on port 5050.
 
+## Native NATS over WebSocket
+
+Alongside the topic-per-URL WebSocket above, the same port serves native NATS clients over
+WebSocket on one reserved path, `/native/ws` (behind the Apache `/nats/` location:
+`wss://<dns>/nats/native/ws`). A native client gets everything NATS offers on one connection:
+any subjects, wildcards, request/reply, queue groups and headers.
+
+```js
+import { wsconnect } from "https://cdn.jsdelivr.net/npm/@nats-io/nats-core@3.5.0/+esm";
+
+const nc = await wsconnect({ servers: "wss://<dns>/nats/native/ws" });
+nc.subscribe("a-topic", { callback: (err, msg) => console.log(msg.subject, msg.string()) });
+nc.publish("a-topic", "hello from a native client");
+```
+
+Go: `nats.Connect("wss://<dns>/nats/native/ws")`. A browser example is in
+client-examples/native-test.html.
+
+Both kinds of client share one subject space: a native publish to `a-topic` reaches WebSocket
+clients on `/a-topic`, and the reverse. WebSocket (topic) clients receive the payload only, not
+NATS headers or reply subjects; the `ping` they send is swallowed, but a native client's `ping`
+is delivered as a message.
+
+| Variable | Default | |
+| --- | --- | --- |
+| `NATS_WS_NATIVE` | `1` | `0` turns native WebSocket off |
+| `NATS_WS_NATIVE_PATH` | `/native/ws` | Must not be a valid topic (so include an inner `/`), nor end `/leafnode` or `/mqtt` |
+
+There is no separate port: the embedded server listens on an ephemeral loopback port that only
+the gateway forwards to. Native clients have no authentication of their own; as with the topic
+WebSocket, that is the front proxy's job. The reasoning is in
+[ADR 0002](doc/adr/0002-native-nats-websocket-on-a-reserved-path.md).
+
 ## Special methods
 
 The http api supports a `/status` endpoint that must be requested using the `QUERY` method.

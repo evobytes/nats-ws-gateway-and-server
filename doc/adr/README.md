@@ -9,3 +9,4 @@ Template: [template.md](template.md).
 | # | Decision | Status |
 | --- | --- | --- |
 | [0001](0001-record-architecture-decisions.md) | Record architecture decisions | Accepted |
+| [0002](0002-native-nats-websocket-on-a-reserved-path.md) | Serve native NATS websocket on a reserved path of the gateway's port | Accepted |

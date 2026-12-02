@@ -3,10 +3,14 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"os/signal"
 	"regexp"
@@ -29,6 +33,9 @@ var upgrader = websocket.Upgrader{
 }
 
 var topicValidator = regexp.MustCompile(`^[a-zA-Z0-9*>._-]+$`)
+
+// defaultNativePath is where native NATS websocket clients connect (ADR 0002).
+const defaultNativePath = "/native/ws"
 
 // topicStats tracks observed NATS traffic per subject, in memory only.
 type topicStats struct {
@@ -148,20 +155,22 @@ func main() {
 		}
 	}
 
+	nativeEnabled := os.Getenv("NATS_WS_NATIVE") != "0"
+	nativePath := os.Getenv("NATS_WS_NATIVE_PATH")
+	if nativePath == "" {
+		nativePath = defaultNativePath // Fallback to default if not set
+	}
+	if nativeEnabled {
+		if err := validateNativePath(nativePath); err != nil {
+			slog.Error("Invalid NATS_WS_NATIVE_PATH", "value", nativePath, "err", err)
+			os.Exit(1)
+		}
+	}
+
 	httpAddr := fmt.Sprintf("%s:%s", natsHost, httpPortStr)
 
 	// NATS server setup
-	opts := &natsserver.Options{
-		Host:           natsHost,
-		Port:           natsPort,
-		NoLog:          false,
-		NoSigs:         true,
-		MaxControlLine: 256,
-		JetStream:      false,
-		Trace:          false,
-		Debug:          false,
-		HTTPPort:       monitorPort,
-	}
+	opts := newServerOptions(natsHost, natsPort, monitorPort, nativeEnabled)
 
 	ns, err := natsserver.NewServer(opts)
 	if err != nil {
@@ -211,33 +220,18 @@ func main() {
 		os.Exit(1)
 	}
 
-	// WebSocket setup
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		topic := strings.Trim(r.URL.Path, "/")
-		if topic == "" {
-			topic = "default"
+	// Native NATS websocket clients reach the embedded server's loopback listener through the gateway
+	var native http.Handler
+	if nativeEnabled {
+		native, err = newNativeProxy(ns.WebsocketURL())
+		if err != nil {
+			slog.Error("Failed to set up native NATS websocket proxy", "err", err)
+			os.Exit(1)
 		}
-		if !topicValidator.MatchString(topic) {
-			http.Error(w, "Invalid topic", http.StatusBadRequest)
-			return
-		}
+		slog.Info("Native NATS websocket enabled", "path", nativePath, "upstream", ns.WebsocketURL())
+	}
 
-		switch {
-		case topic == "status" && r.Method == "QUERY":
-			// Handle status command
-			handleStatus(w, r, startTime, tracker)
-		case r.Method == http.MethodGet:
-			// Handle WebSocket upgrade
-			handleWebSocket(w, r, topic, nc)
-		case r.Method == http.MethodPost:
-			// Handle HTTP POST request
-			handleHttpPost(w, r, topic, nc)
-		default:
-			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
-		}
-	})
-
-	server := &http.Server{Addr: httpAddr}
+	server := &http.Server{Addr: httpAddr, Handler: newGatewayHandler(nc, tracker, startTime, native, nativePath)}
 
 	// Start HTTP server
 	go func() {
@@ -263,6 +257,119 @@ func main() {
 	nc.Drain()
 	ns.Shutdown()
 	slog.Info("Exit complete")
+}
+
+// newServerOptions builds the embedded NATS server's options. With native enabled, the server
+// also listens for native NATS websocket clients on an ephemeral loopback port, without TLS:
+// only the gateway reaches it, and TLS is the front proxy's job (ADR 0002).
+func newServerOptions(host string, port, monitorPort int, native bool) *natsserver.Options {
+	opts := &natsserver.Options{
+		Host:           host,
+		Port:           port,
+		NoLog:          false,
+		NoSigs:         true,
+		MaxControlLine: 4096, // room for a native client's CONNECT, which carries its name and any credentials
+		JetStream:      false,
+		Trace:          false,
+		Debug:          false,
+		HTTPPort:       monitorPort,
+	}
+	if native {
+		opts.Websocket = natsserver.WebsocketOpts{
+			Host:  "127.0.0.1",
+			Port:  -1,
+			NoTLS: true,
+		}
+	}
+	return opts
+}
+
+// validateNativePath rejects a native path that could also be a topic, or that the NATS server
+// would read as its leafnode or MQTT websocket endpoint.
+func validateNativePath(p string) error {
+	if !strings.HasPrefix(p, "/") {
+		return errors.New("must start with /")
+	}
+	if topicValidator.MatchString(strings.Trim(p, "/")) {
+		return errors.New("is also a valid topic; include an inner / (e.g. /native/ws)")
+	}
+	if strings.HasSuffix(p, "/leafnode") || strings.HasSuffix(p, "/mqtt") {
+		return errors.New("must not end in /leafnode or /mqtt")
+	}
+	return nil
+}
+
+// newNativeProxy forwards native NATS websocket upgrades to the embedded server's listener.
+func newNativeProxy(wsURL string) (*httputil.ReverseProxy, error) {
+	target, err := url.Parse(wsURL)
+	if err != nil {
+		return nil, err
+	}
+	target.Scheme = "http"
+	return &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.Out.URL.Path, pr.Out.URL.RawPath = "/", ""
+			// nats-server takes X-Forwarded-For only when it is a single IP, so send one: the
+			// hop the front proxy added (the last), else the peer itself.
+			if ip := clientIP(pr.In); ip != "" {
+				pr.Out.Header.Set("X-Forwarded-For", ip)
+			}
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			slog.Warn("Native NATS websocket proxy failed", "client", r.RemoteAddr, "err", err)
+			http.Error(w, "NATS websocket unavailable", http.StatusBadGateway)
+		},
+	}, nil
+}
+
+func clientIP(r *http.Request) string {
+	if xff := r.Header.Values("X-Forwarded-For"); len(xff) > 0 {
+		hops := strings.Split(xff[len(xff)-1], ",")
+		if ip := strings.TrimSpace(hops[len(hops)-1]); net.ParseIP(ip) != nil {
+			return ip
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return ""
+	}
+	return host
+}
+
+// newGatewayHandler routes the gateway's one port: native NATS websocket on its reserved path,
+// otherwise the path is a topic for the overlay websocket, POST, or the status query.
+func newGatewayHandler(nc *nats.Conn, tracker *topicStats, startTime time.Time, native http.Handler, nativePath string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if native != nil && r.URL.Path == nativePath {
+			slog.Info("Native NATS websocket connection", "client", r.RemoteAddr)
+			native.ServeHTTP(w, r)
+			return
+		}
+
+		topic := strings.Trim(r.URL.Path, "/")
+		if topic == "" {
+			topic = "default"
+		}
+		if !topicValidator.MatchString(topic) {
+			http.Error(w, "Invalid topic", http.StatusBadRequest)
+			return
+		}
+
+		switch {
+		case topic == "status" && r.Method == "QUERY":
+			// Handle status command
+			handleStatus(w, r, startTime, tracker)
+		case r.Method == http.MethodGet:
+			// Handle WebSocket upgrade
+			handleWebSocket(w, r, topic, nc)
+		case r.Method == http.MethodPost:
+			// Handle HTTP POST request
+			handleHttpPost(w, r, topic, nc)
+		default:
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		}
+	}
 }
 
 // handleWebSocket manages the WebSocket connection logic

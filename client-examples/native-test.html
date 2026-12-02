@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <title>Native NATS WebSocket Demo</title>
+  </head>
+  <body>
+    <h2>Native NATS</h2>
+    <p>Connects as a NATS client to the gateway's native path; open local-test.html beside it to
+      see both kinds of client on the same topic.</p>
+    <input type="text" id="url" size="40" value="ws://127.0.0.1:8080/native/ws" />
+    <input type="text" id="subject" value="a-topic" />
+    <button class=connect>Connect</button><br>
+    <textarea id="log" cols="80" rows="10" readonly></textarea><br>
+    <input type="text" id="msg" value=hello placeholder="Type message..." />
+    <button class=send disabled>Send</button>
+
+    <script type=module>
+import { wsconnect } from "https://cdn.jsdelivr.net/npm/@nats-io/nats-core@3.5.0/+esm";
+
+const $ = sel => document.querySelector(sel);
+const log = line => {
+  $("#log").value += line + "\n";
+  $("#log").scrollTop = $("#log").scrollHeight;
+};
+
+let nc;
+
+$(".connect").onclick = async () => {
+  await nc?.close();
+  const subject = $("#subject").value;
+  try {
+    nc = await wsconnect({ servers: $("#url").value });
+  } catch (err) {
+    log(`[system] ${err.message}`);
+    return;
+  }
+  log(`[system] Connected to ${$("#url").value}, subscribed to ${subject}`);
+  $(".send").disabled = false;
+  nc.subscribe(subject, { callback: (err, msg) => log(err ? `[error] ${err.message}` : `${msg.subject}: ${msg.string()}`) });
+  nc.closed().then(err => {
+    log(`[system] Closed${err ? `: ${err.message}` : ""}`);
+    $(".send").disabled = true;
+  });
+};
+
+$(".send").onclick = () => nc.publish($("#subject").value, $("#msg").value);
+</script>
+  </body>
+</html>
