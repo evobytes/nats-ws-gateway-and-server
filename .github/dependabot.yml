@@ -1,0 +1,8 @@
+# Keeps the actions in .github/workflows current, so a runtime deprecation
+# (Node 20 in 2026) arrives as a PR rather than a CI warning.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
