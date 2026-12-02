@@ -15,7 +15,7 @@ jobs:
     outputs:
       all_cmds: ${{ steps.discover.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - id: discover
         run: |
           COMMANDS=$(ls -d cmd/*/ | xargs -n 1 basename | jq -R '{"app_name": .}' | jq -s -c .)
@@ -29,7 +29,7 @@ jobs:
     outputs:
       changed_cmds: ${{ steps.changed.outputs.matrix }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
       - id: changed
         shell: bash
@@ -67,11 +67,11 @@ jobs:
         goos: [linux, windows]
         goarch: [amd64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: 'stable'
           cache: false
@@ -217,7 +217,7 @@ jobs:
             -C "$STAGING_DIR" .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.command.app_name }}-${{ matrix.goos }}-${{ matrix.goarch }}-artifacts
           path: |
@@ -235,7 +235,7 @@ jobs:
       matrix:
         command: ${{ fromJson( (needs.discover-changed.outputs.changed_cmds != '[]' && needs.discover-changed.outputs.changed_cmds) || needs.discover-commands.outputs.all_cmds ) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
 
       # Recompute per-app version (same logic) so tag matches packaged version
@@ -279,7 +279,7 @@ jobs:
 
       # Download only this app's artifacts (merge linux & windows zips)
       - name: Download artifacts for this app
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: ${{ matrix.command.app_name }}-*-artifacts
           merge-multiple: true
@@ -369,7 +369,7 @@ jobs:
           echo "notes_file=${RELEASE_BODY}" >> "$GITHUB_OUTPUT"
 
       - name: Create GitHub Release for ${{ steps.ver.outputs.tag }}
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.ver.outputs.tag }}
           files: |
